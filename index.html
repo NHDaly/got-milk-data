@@ -1857,6 +1857,29 @@ function clearSavedUpload() {
     } catch { /* nothing to clear */ }
 }
 
+// The day boundary is a preference, not data, so it is remembered separately
+// from the uploaded file and survives forgetting that file.
+const SAVED_DAY_START_KEY = "gotMilkData.dayStart";
+
+function loadSavedDayStart() {
+    try {
+        // Check the raw value: Number(null) is 0, which would silently override
+        // the default with midnight whenever nothing has been saved yet.
+        const raw = localStorage.getItem(SAVED_DAY_START_KEY);
+        if (raw === null || raw.trim() === "") return null;
+        const hour = Number(raw);
+        return Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : null;
+    } catch {
+        return null;
+    }
+}
+
+function saveDayStart(hour) {
+    try {
+        localStorage.setItem(SAVED_DAY_START_KEY, String(hour));
+    } catch { /* storage blocked; the slider still works for this visit */ }
+}
+
 // --- Wiring -------------------------------------------------------------
 
 const fileInput = document.getElementById("fileInput");
@@ -1925,6 +1948,7 @@ clearSavedButton.addEventListener("click", () => {
 // day is cleared rather than left pointing at a stale key.
 dayStartSlider.addEventListener("input", () => {
     for (const paceView of PACE_VIEWS) paceView.selected = null;
+    saveDayStart(dayStartHour());
     updateSummaries();
 });
 
@@ -1962,6 +1986,11 @@ function scrollToHash() {
 }
 
 linkifyHeadings();
+
+// Restore the remembered day boundary before the first render, so every per-day
+// figure is computed with it rather than briefly with the default.
+const savedDayStart = loadSavedDayStart();
+if (savedDayStart !== null) dayStartSlider.value = String(savedDayStart);
 
 // Prefer the file saved on a previous visit; otherwise start on a sample.
 const savedUpload = loadSavedUpload();
