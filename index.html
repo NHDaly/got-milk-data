@@ -343,6 +343,20 @@ a full cosine bell (100%).
     <canvas id="gapVolChart"></canvas>
 </div>
 
+<h3 class="chart-title">Breast milk vs formula</h3>
+<div class="summary" id="milkRatioSummary"></div>
+<div class="summary">Share of each whole day's volume by what was in the bottle, stacked to 100%. Feeding at the breast counts as breast milk.</div>
+<div class="chart-container">
+    <canvas id="milkRatioChart"></canvas>
+</div>
+
+<h3 class="chart-title">Does the kind of milk change how much she drinks?</h3>
+<div class="summary" id="milkVolSummary"></div>
+<div class="summary">One point per whole day: how much of that day was formula, against the total she drank.</div>
+<div class="chart-container">
+    <canvas id="milkVolChart"></canvas>
+</div>
+
 <h3 class="chart-title">Data anomalies</h3>
 <div class="summary">Rows with missing or unreadable values, across all data — go fix these at the source.</div>
 <div id="anomalies"></div>
@@ -358,6 +372,7 @@ const COLUMN = {
     start: 1,
     duration: 3,
     leftVolume: 4,  // left-breast volume on Pump rows, e.g. "40ml"
+    condition: 4,   // same column on Feed rows: "Breast Milk" or "Formula"
     location: 5,    // "Bottle" or "Breast" on Feed rows
     volume: 6,      // bottle volume on Feed rows / right-breast volume on Pump rows
 };
@@ -419,6 +434,20 @@ function parseWeightGrams(text) {
 // duration, so their volume is estimated from `breastMlPerMin`. A feed whose
 // volume was never entered still returns with ml = 0: it's a real feeding for
 // gap-timing purposes, and volume-based stats filter it out (ml > 0) themselves.
+// What was in the bottle. Feeding at the breast is breast milk by definition;
+// for a bottle the kind comes from the Start Condition column. Anything else
+// (blank, or a wording we don't recognise) stays UNKNOWN and is left out of the
+// breast-milk-vs-formula ratio rather than guessed at.
+const MILK = { BREAST: "Breast milk", FORMULA: "Formula", UNKNOWN: "Unknown" };
+
+function milkKind(condition, source) {
+    if (source === "Breast") return MILK.BREAST;
+    const text = (condition ?? "").toLowerCase();
+    if (text.includes("formula")) return MILK.FORMULA;
+    if (text.includes("breast")) return MILK.BREAST;
+    return MILK.UNKNOWN;
+}
+
 function parseFeedRow(columns, breastMlPerMin) {
     if (columns[COLUMN.type]?.trim() !== "Feed") return null;
 
@@ -438,7 +467,7 @@ function parseFeedRow(columns, breastMlPerMin) {
             return null;
     }
 
-    return { time, ml, source };
+    return { time, ml, source, kind: milkKind(columns[COLUMN.condition], source) };
 }
 
 // Turns one "Growth" row into a weight event { time, grams }, or null. A Growth
@@ -623,6 +652,8 @@ const feedSummary = document.getElementById("feedSummary");
 const pumpSummary = document.getElementById("pumpSummary");
 const diaperSummary = document.getElementById("diaperSummary");
 const weightSummary = document.getElementById("weightSummary");
+const milkRatioSummary = document.getElementById("milkRatioSummary");
+const milkVolSummary = document.getElementById("milkVolSummary");
 const dayStartSlider = document.getElementById("dayStartSlider");
 const dayStartValue = document.getElementById("dayStartValue");
 const anomaliesEl = document.getElementById("anomalies");
@@ -700,6 +731,8 @@ let weightChart = null;
 let gapChart = null;      // gap-between-feeds over time (shares the time axis)
 let gapHistChart = null;  // gap-duration histogram (own bin axis)
 let gapVolChart = null;   // feed volume vs. preceding gap (own axes)
+let milkRatioChart = null; // breast milk vs formula share over time (time axis)
+let milkVolChart = null;   // daily volume vs formula share (own axes)
 
 // Parsed events for the current dataset, kept so the range summaries can be
 // recomputed on zoom/pan without re-parsing.
@@ -767,7 +800,7 @@ function chartOptions(yTitle, {
 function applyView() {
     const { min, max } = view ?? extent;
     zoomValue.textContent = formatDuration(max - min);
-    for (const c of [feedChart, pumpChart, diaperChart, weightChart, gapChart]) {
+    for (const c of [feedChart, pumpChart, diaperChart, weightChart, gapChart, milkRatioChart]) {
         c.options.scales.x.min = min;
         c.options.scales.x.max = max;
         c.update("none");
@@ -844,6 +877,36 @@ function dailyBuckets(events, min, max) {
         byDay.set(start, bucket);
     }
     return [...byDay.values()];
+}
+
+// Per-day volume split by what was in the bottle. The day set is derived from
+// all feeds at once -- not from per-kind subsets -- so the two kinds can never
+// disagree about which days are whole, which would skew the ratio. Same
+// whole-days-only rule as dailyBuckets.
+function dailyKindBuckets(min, max) {
+    const events = feedEvents; // volume feeds only, already sorted
+    if (!events.length) return [];
+
+    const lo = Math.max(min, events[0].time.getTime());
+    const hi = Math.min(max, events[events.length - 1].time.getTime());
+    const startHour = dayStartHour();
+
+    const byDay = new Map();
+    for (const e of events) {
+        const t = e.time.getTime();
+        if (t < lo || t > hi) continue;
+        const start = dayStartOf(e.time, startHour);
+        if (start < lo || start + DAY_MS > hi) continue;
+
+        const bucket = byDay.get(start)
+            ?? { when: new Date(start), breast: 0, formula: 0, unknown: 0, total: 0 };
+        if (e.kind === MILK.FORMULA) bucket.formula += e.ml;
+        else if (e.kind === MILK.BREAST) bucket.breast += e.ml;
+        else bucket.unknown += e.ml;
+        bucket.total += e.ml;
+        byDay.set(start, bucket);
+    }
+    return [...byDay.values()].sort((a, b) => a.when - b.when);
 }
 
 const fmtCount = v => (Number.isInteger(v) ? String(v) : v.toFixed(1));
@@ -1283,6 +1346,90 @@ function updatePaceChart(view, min, max) {
     }
 }
 
+// --- Breast milk vs formula ---------------------------------------------
+
+// Two questions, two charts: how the mix has shifted over time, and whether the
+// mix goes with drinking more or less. Both are per whole day, so they follow
+// the day-start boundary like every other "per day" figure.
+function updateMilkCharts(min, max) {
+    const days = dailyKindBuckets(min, max);
+    // The ratio is over known kinds only; an unrecognised Start Condition is
+    // reported rather than silently counted as one or the other.
+    const known = d => d.breast + d.formula;
+
+    milkRatioChart.data.datasets[0].data = days.map(d => ({
+        x: d.when.getTime(), y: known(d) > 0 ? (d.breast / known(d)) * 100 : null,
+    }));
+    milkRatioChart.data.datasets[1].data = days.map(d => ({
+        x: d.when.getTime(), y: known(d) > 0 ? (d.formula / known(d)) * 100 : null,
+    }));
+    milkRatioChart.update("none");
+
+    // Does the kind go with volume? One point per day: how much of that day was
+    // formula, against how much she drank in total.
+    const points = days.filter(d => known(d) > 0)
+        .map(d => ({ x: (d.formula / known(d)) * 100, y: d.total }));
+    milkVolChart.data.datasets[0].data = points;
+
+    const fit = linearRegression(points);
+    if (fit) {
+        const xs = points.map(p => p.x);
+        const x0 = Math.min(...xs), x1 = Math.max(...xs);
+        milkVolChart.data.datasets[1].data = [
+            { x: x0, y: fit.slope * x0 + fit.intercept },
+            { x: x1, y: fit.slope * x1 + fit.intercept },
+        ];
+    } else {
+        milkVolChart.data.datasets[1].data = [];
+    }
+    milkVolChart.update("none");
+
+    // Captions.
+    const totals = days.reduce((a, d) => ({
+        breast: a.breast + d.breast, formula: a.formula + d.formula,
+        unknown: a.unknown + d.unknown,
+    }), { breast: 0, formula: 0, unknown: 0 });
+    const knownTotal = totals.breast + totals.formula;
+
+    if (!days.length || knownTotal <= 0) {
+        milkRatioSummary.textContent = "No whole days of labelled feeds in view.";
+        milkVolSummary.textContent = "Not enough days in view to compare.";
+        return;
+    }
+
+    // Per-bottle averages answer the same question at the level of one feed.
+    const avgOf = kind => {
+        const v = feedEvents.filter(inRange(min, max))
+            .filter(e => e.source === "Bottle" && e.kind === kind).map(e => e.ml);
+        return v.length ? { avg: v.reduce((s, x) => s + x, 0) / v.length, n: v.length } : null;
+    };
+    const breastBottles = avgOf(MILK.BREAST), formulaBottles = avgOf(MILK.FORMULA);
+    const perBottle = (label, s) => (s ? `${label} ${formatMl(s.avg)} (n=${s.n})` : "");
+    const bottleBits = [perBottle("breast-milk bottles avg", breastBottles),
+        perBottle("formula avg", formulaBottles)].filter(Boolean).join(", ");
+
+    milkRatioSummary.textContent =
+        `Over ${days.length} day${days.length === 1 ? "" : "s"}: ` +
+        `${Math.round((totals.breast / knownTotal) * 100)}% breast milk / ` +
+        `${Math.round((totals.formula / knownTotal) * 100)}% formula` +
+        (bottleBits ? ` · ${bottleBits}` : "") +
+        (totals.unknown > 0 ? ` · ${formatMl(totals.unknown)} unlabelled, excluded` : "") + ".";
+
+    if (!fit || points.length < 3) {
+        milkVolSummary.textContent =
+            `Only ${points.length} day${points.length === 1 ? "" : "s"} in view ` +
+            `-- zoom out for enough days to judge a trend.`;
+        return;
+    }
+    const per10 = fit.slope * 10; // ml per 10 percentage points more formula
+    const strength = Math.abs(fit.r) < 0.3 ? "no clear relationship"
+        : Math.abs(fit.r) < 0.6 ? "a weak relationship" : "a strong relationship";
+    milkVolSummary.textContent =
+        `${points.length} days · r = ${fit.r.toFixed(2)} (${strength}) · ` +
+        `each +10% formula goes with ${per10 >= 0 ? "+" : "−"}${formatMl(Math.abs(per10))} per day. ` +
+        `Correlation, not cause -- other things change over time too.`;
+}
+
 // Refresh all per-chart summaries for the currently viewed time range.
 function updateSummaries() {
     const { min, max } = view ?? extent;
@@ -1291,6 +1438,7 @@ function updateSummaries() {
     renderDiaperStats(min, max);
     updateWeightSummary(min, max);
     updateGapCharts(min, max);
+    updateMilkCharts(min, max);
     dayStartValue.textContent = formatHourLabel(dayStartHour());
     for (const paceView of PACE_VIEWS) updatePaceChart(paceView, min, max);
 }
@@ -1529,6 +1677,43 @@ function render() {
                 xType: "category", xTitle: "Gap before feed (hours)",
             }),
         });
+        // Breast milk vs formula: the mix over time, as two bands stacked to
+        // 100%, and daily volume against how much of that day was formula.
+        const MILK_COLORS = { breast: "#27a567", formula: "#e8a13a" };
+        const ratioOptions = chartOptions("Share of daily volume (%)", {
+            tooltipLabel: ctx => `${ctx.dataset.label}: ${Math.round(ctx.parsed.y)}%`,
+        });
+        ratioOptions.scales.y.max = 100;
+        ratioOptions.scales.y.stacked = true;
+        milkRatioChart = new Chart(document.getElementById("milkRatioChart"), {
+            type: "line",
+            plugins: [nightShadingPlugin],
+            data: { datasets: [
+                makeDataset("Breast milk", MILK_COLORS.breast, false, [],
+                    { fill: "origin", pointRadius: 2, backgroundColor: "rgba(39, 165, 103, 0.35)" }),
+                makeDataset("Formula", MILK_COLORS.formula, false, [],
+                    { fill: "-1", pointRadius: 2, backgroundColor: "rgba(232, 161, 58, 0.35)" }),
+            ] },
+            options: ratioOptions,
+        });
+        milkVolChart = new Chart(document.getElementById("milkVolChart"), {
+            type: "line",
+            data: { datasets: [
+                makeDataset("Days", MILK_COLORS.formula, false, [], {
+                    showLine: false, pointRadius: 4, pointHoverRadius: 6,
+                    backgroundColor: "rgba(232, 161, 58, 0.6)",
+                    borderColor: "rgba(232, 161, 58, 0.6)",
+                }),
+                makeDataset("Trend", "#d9456f", false, [], { pointRadius: 0, borderWidth: 2 }),
+            ] },
+            options: chartOptions("Total that day (ml)", {
+                xType: "linear", xTitle: "Share of the day that was formula (%)",
+                beginAtZero: false,
+                tooltipLabel: ctx => ctx.datasetIndex === 0
+                    ? `${Math.round(ctx.parsed.x)}% formula · ${Math.round(ctx.parsed.y)} ml`
+                    : "trend",
+            }),
+        });
         gapVolChart = new Chart(document.getElementById("gapVolChart"), {
             type: "line",
             data: { datasets: [
@@ -1568,7 +1753,7 @@ function render() {
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 function updateCursor() {
-    for (const c of [feedChart, pumpChart, diaperChart, weightChart, gapChart]) {
+    for (const c of [feedChart, pumpChart, diaperChart, weightChart, gapChart, milkRatioChart]) {
         if (c) c.canvas.style.cursor = view ? "grab" : "default";
     }
 }
@@ -1759,11 +1944,16 @@ function enablePan(chart) {
 // the day rate (23.3) even though each night feed is smaller.
 function dayNightDemo() {
     const rows = ["Type\tStart\tEnd\tDuration\tStart Condition\tStart Location\tEnd Condition\tNotes"];
-    const feed = (day, hour, ml) =>
-        rows.push(`Feed\t2026-06-0${day} ${hour}:00\t\t\tFormula\tBottle\t${ml}ml`);
+    const feed = (day, hour, ml, kind) =>
+        rows.push(`Feed\t2026-06-0${day} ${hour}:00\t\t\t${kind}\tBottle\t${ml}ml`);
+    // The mix shifts from mostly breast milk to mostly formula across the five
+    // days, so the breast-milk-vs-formula charts have something to show.
     for (let day = 1; day <= 5; day++) {
-        for (const hour of [6, 9, 12, 15]) feed(day, hour, 70);
-        for (const hour of [18, 20, 22, 0, 2, 4]) feed(day, hour, 55);
+        const formulaEvery = [6, 4, 3, 2, 1][day - 1]; // every Nth feed is formula
+        let n = 0;
+        const kindFor = () => (++n % formulaEvery === 0 ? "Formula" : "Breast Milk");
+        for (const hour of [6, 9, 12, 15]) feed(day, hour, 70, kindFor());
+        for (const hour of [18, 20, 22, 0, 2, 4]) feed(day, hour, 55, kindFor());
     }
     // Diapers: one on waking and roughly every 3 h after, two of them dirty.
     const diaper = (day, hour, status) =>
